@@ -12,7 +12,13 @@
 #
 # Two phases, run back-to-back in one sitting by default:
 #
-#   1. Capture: a live preview window (rectified right image) waits for a
+# Reference camera: --camera left (default) or right. The hand-eye calibration
+# (camera_registration.py -c /RIG/<camera>) must be against the same camera;
+# that camera's rectified image is previewed, saved (<camera>_rect/) and used
+# for every projection, and meta.reference_camera records which one it was.
+# Datasets without that field were all recorded against the right camera.
+#
+#   1. Capture: a live preview window (rectified reference image) waits for a
 #      keypress. Press 'c' to snapshot a frame (images + raw poses saved
 #      immediately, like hand_eye_gt_raw.py's automatic capture, but
 #      keypress-triggered instead of timer-based). Press 'q' once you have
@@ -86,7 +92,20 @@ GRIPPER_POSE_NAME = 'psm1_local_measured_cp'
 SHAFT_POSE_NAME = 'psm1_shaft_end_local_cp'
 
 DATASET_JSON_NAME = 'hand_eye_rodrigues_dataset.json'
-IMAGE_SUBDIRS = ('left', 'right', 'right_rect', 'overlay_nominal', 'overlay_manual')
+DEFAULT_CAMERA = 'left'   # reference camera (must match camera_registration.py -c /RIG/<camera>)
+
+
+def image_subdirs(camera: str):
+    return ('left', 'right', f'{camera}_rect', 'overlay_nominal', 'overlay_manual')
+
+
+def reference_camera(meta: dict) -> str:
+    # datasets recorded before the reference camera was selectable all used the right camera
+    return meta.get('reference_camera', 'right')
+
+
+def rect_image_key(meta: dict) -> str:
+    return f'{reference_camera(meta)}_rect_image'
 
 LIVE_WINDOW_NAME = 'Live capture (c: capture, q: finish & align, ESC: abort)'
 ALIGN_WINDOW_NAME = 'Adjust manual pose (s: save, r: reset, x: skip, n/p: next/prev, q: quit)'
@@ -403,8 +422,9 @@ class RawCapture:
     def __init__(self, node, arm_handle, cam_T_base: numpy.ndarray, out_dir: str, num_frames: int,
                  startup_delay: float, max_pose_age: float,
                  marker_size: float, jaw_length_m: float, jaw_half_angle_deg: float, jaw_half_width_m: float,
-                 video_source: str = svc.DEFAULT_SOURCE_NAME):
+                 video_source: str = svc.DEFAULT_SOURCE_NAME, camera: str = DEFAULT_CAMERA):
         self.node = node
+        self.camera = camera
         self.arm_handle = arm_handle
         self.cam_T_base = cam_T_base
         self.out_dir = out_dir
@@ -416,9 +436,13 @@ class RawCapture:
         self.jaw_half_angle_deg = jaw_half_angle_deg
         self.jaw_half_width_m = jaw_half_width_m
         self.start_time = time.time()
+        # the pipeline-wide kinematics snapshot (robot_kinematics_recorder.py): SUJ / ECM / PSM poses + joint
+        # states (ECM, SUJ, PSM + jaw), stored with every frame like every other image-recording script
+        from robot_kinematics_recorder import KinematicsRecorder
+        self.kinematics = KinematicsRecorder(node, arm_handle, 'PSM1', max_pose_age)
 
         os.makedirs(self.out_dir, exist_ok=True)
-        for sub in IMAGE_SUBDIRS:
+        for sub in image_subdirs(camera):
             os.makedirs(os.path.join(self.out_dir, sub), exist_ok=True)
 
         self.dataset_json_path = os.path.join(self.out_dir, DATASET_JSON_NAME)
@@ -429,6 +453,9 @@ class RawCapture:
         self.records = data.get('records', [])
         self.meta = data.get('meta', {})
         self.count = len(self.records)
+        if self.records and reference_camera(self.meta) != camera:
+            raise SystemExit(f'{self.dataset_json_path} was recorded against the {reference_camera(self.meta)} camera '
+                             f'-- resume it with --camera {reference_camera(self.meta)} or use a new --output-dir')
 
         self.dist_coeffs = numpy.zeros((5, 1))
 
@@ -437,15 +464,16 @@ class RawCapture:
         self.camera_matrix = None
 
         # Images straight from the DeckLink cards (DecklinkVideoGstreamerClient)
-        # instead of /RIG/{left,right}/image_raw + right/image_rect; camera_info
-        # from the same dvrk_video yamls gscam published, and right_rect made
+        # instead of /RIG/{left,right}/image_raw + <camera>/image_rect; camera_info
+        # from the same dvrk_video yamls gscam published, and <camera>_rect made
         # with the same maps image_proc's rectify node used.
         self.capture = svc.StereoVideoCapture(video_source)
         for side in ('left', 'right'):
             path = svc.calibration_yaml_path(side, RIG)
             self._info_callback(side)(svc.load_camera_info(side, RIG, path))
             print(f'{side} camera_info from {path}')
-        self.rectify_right = svc.CameraInfoRectifier(self.latest_camera_info['right'][0])
+        self.rectify_ref = svc.CameraInfoRectifier(self.latest_camera_info[camera][0])
+        print(f'Reference camera: {camera}')
 
         for name, topic in POSE_TOPICS.items():
             print(f'Subscribing to {topic} ({name})')
@@ -462,7 +490,7 @@ class RawCapture:
     def _info_callback(self, name):
         def cb(info_msg):
             self.latest_camera_info[name] = (info_msg, time.time())
-            if name == 'right':
+            if name == self.camera:
                 projection_matrix = numpy.array(info_msg.p).reshape((3, 4))
                 self.camera_matrix = projection_matrix[0:3, 0:3]
         return cb
@@ -477,6 +505,7 @@ class RawCapture:
     def _save_json(self):
         meta = dict(self.meta)
         meta['rig'] = RIG
+        meta['reference_camera'] = self.camera
         meta['cam_T_base'] = self.cam_T_base.tolist()
         meta['cam_T_base_rodrigues'] = matrix_to_rodrigues(self.cam_T_base)
         meta['gripper_pose_name'] = GRIPPER_POSE_NAME
@@ -516,7 +545,7 @@ class RawCapture:
         frame = self.capture.latest()
         if frame is None:
             return
-        img = self.rectify_right(frame.right)
+        img = self.rectify_ref(getattr(frame, self.camera))
 
         now = time.time()
         lines = [f'Captured {self.count}/{self.num_frames}  --  [c]apture  [q]uit & align  [ESC]abort']
@@ -542,7 +571,7 @@ class RawCapture:
             print('Still within startup delay.')
             return False
         if self.camera_matrix is None:
-            print('No camera_info received yet for right/camera_info.')
+            print(f'No camera_info received yet for {self.camera}/camera_info.')
             return False
         missing = self._missing_or_stale(now)
         if missing:
@@ -554,7 +583,8 @@ class RawCapture:
             psm1_local_cp, _ = self.arm_handle.local.measured_cp()
             psm1_jp, _ = self.arm_handle.measured_jp()
             shaft_end_local_cp = self.arm_handle.local.forward_kinematics(psm1_jp[0:4])
-        except TimeoutError as e:
+            kinematics = self.kinematics.snapshot()
+        except (TimeoutError, RuntimeError) as e:
             print(f'Cannot capture, PSM1 pose/kinematics not available: {e}')
             return False
 
@@ -574,18 +604,18 @@ class RawCapture:
         idx = self.count
         left_img = frame.left
         right_img = frame.right
-        right_rect_img = self.rectify_right(right_img)
+        ref_rect_img = self.rectify_ref(left_img if self.camera == 'left' else right_img)
 
         lfname = f'left-{idx:04d}.png'
         rfname = f'right-{idx:04d}.png'
-        rectfname = f'right_rect-{idx:04d}.png'
+        rectfname = f'{self.camera}_rect-{idx:04d}.png'
         nominal_overlay_fname = f'overlay-{idx:04d}.png'
         cv2.imwrite(os.path.join(self.out_dir, 'left', lfname), left_img)
         cv2.imwrite(os.path.join(self.out_dir, 'right', rfname), right_img)
-        cv2.imwrite(os.path.join(self.out_dir, 'right_rect', rectfname), right_rect_img)
+        cv2.imwrite(os.path.join(self.out_dir, f'{self.camera}_rect', rectfname), ref_rect_img)
 
         nominal_overlay_img, _, _ = draw_full_overlay(
-            right_rect_img.copy(), self.camera_matrix, self.dist_coeffs,
+            ref_rect_img.copy(), self.camera_matrix, self.dist_coeffs,
             cam_T_shaft_end_nominal, cam_T_gripper_nominal,
             self.marker_size, self.jaw_length_m, self.jaw_half_angle_deg, self.jaw_half_width_m,
         )
@@ -596,9 +626,13 @@ class RawCapture:
             'timestamp': now,
             'left_image': f'left/{lfname}',
             'right_image': f'right/{rfname}',
-            'right_rect_image': f'right_rect/{rectfname}',
+            f'{self.camera}_rect_image': f'{self.camera}_rect/{rectfname}',
             'overlay_nominal_image': f'overlay_nominal/{nominal_overlay_fname}',
             'poses': poses,
+            'joint_positions': [float(v) for v in psm1_jp],
+            'base_T_gripper': base_T_gripper.tolist(),
+            'base_T_shaft_end': base_T_shaft_end.tolist(),
+            'kinematics': kinematics,          # robot_kinematics_recorder snapshot (incl. joint states)
             'cam_T_gripper_nominal': cam_T_gripper_nominal.tolist(),
             'cam_T_shaft_end_nominal': cam_T_shaft_end_nominal.tolist(),
             'alignment_status': 'pending',
@@ -698,7 +732,7 @@ class AlignmentPass:
         self.current_trans_m = list(saved['trans_m']) if saved else [0.0, 0.0, 0.0]
         self.current_rot_deg = list(saved['rot_deg']) if saved else [0.0, 0.0, 0.0]
 
-        image_path = os.path.join(self.out_dir, record['right_rect_image'])
+        image_path = os.path.join(self.out_dir, record[rect_image_key(self.meta)])
         self._base_img = cv2.imread(image_path)
         if self._base_img is None:
             print(f'Could not read {image_path}')
@@ -907,12 +941,13 @@ def load_dataset_for_alignment(out_dir: str):
     records = data.get('records', [])
     if not records:
         raise ValueError(f'{dataset_json_path} has no recorded frames yet')
-    if 'right_camera_info' not in meta:
-        raise ValueError(f'{dataset_json_path} has no right_camera_info in its meta -- cannot project poses')
-    p_matrix = numpy.array(meta['right_camera_info']['P']).reshape((3, 4))
+    camera = reference_camera(meta)
+    if f'{camera}_camera_info' not in meta:
+        raise ValueError(f'{dataset_json_path} has no {camera}_camera_info in its meta -- cannot project poses')
+    p_matrix = numpy.array(meta[f'{camera}_camera_info']['P']).reshape((3, 4))
     camera_matrix = p_matrix[0:3, 0:3]
     dist_coeffs = numpy.zeros((5, 1))
-    for sub in IMAGE_SUBDIRS:
+    for sub in image_subdirs(camera):
         os.makedirs(os.path.join(out_dir, sub), exist_ok=True)
     return dataset_json_path, meta, records, camera_matrix, dist_coeffs
 
@@ -972,6 +1007,12 @@ def main():
         help='width of the drawn jaw blades and the shaft-point pivot ring, in mm (default: 4mm)',
     )
     parser.add_argument(
+        '--camera', choices=('left', 'right'), default=DEFAULT_CAMERA,
+        help='reference camera: its rectified image is shown/saved and projected onto. Must be the camera the '
+             'hand-eye calibration was solved against (camera_registration.py -c /RIG/<camera>). '
+             f'Ignored with --align-only (the dataset records its camera). Default: {DEFAULT_CAMERA}',
+    )
+    parser.add_argument(
         '--video-source', type=str, default=svc.DEFAULT_SOURCE_NAME,
         help='name of the running DecklinkVideoGstreamerClient video_source (-n), see start_video_source.sh',
     )
@@ -1004,6 +1045,8 @@ def main():
         maybe_apply_hand_eye_correction(args.hand_eye_json, cam_T_base_at_capture, records, args.output_dir)
         return
 
+    from image_generation_gt_hand_eye import check_hand_eye_camera
+    check_hand_eye_camera(args.hand_eye_json, args.camera)
     cam_T_base = load_hand_eye_calibration(args.hand_eye_json)
 
     ral = crtk.ral('hand_eye_rodrigues_dataset')
@@ -1014,7 +1057,7 @@ def main():
     capture = RawCapture(
         ral._node, arm_handle, cam_T_base, args.output_dir, args.num_frames,
         args.startup_delay, args.max_pose_age, args.marker_size, jaw_length_m, args.jaw_angle_deg, jaw_half_width_m,
-        video_source=args.video_source,
+        video_source=args.video_source, camera=args.camera,
     )
 
     if capture.is_done():

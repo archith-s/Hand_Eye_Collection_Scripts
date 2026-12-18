@@ -10,13 +10,14 @@
 #
 # Three phases, run back-to-back in one sitting by default:
 #
-#   1. Record: only what the evaluation needs -- the stereo-rectified right
-#      image plus the GT gripper / shaft-end poses, computed exactly like
+#   1. Record: only what the evaluation needs -- the stereo-rectified image of
+#      the reference camera (--camera, default left: the camera the hand-eye
+#      calibration was solved against) plus the GT gripper / shaft-end poses, computed exactly like
 #      image_generation_gt_hand_eye.py (whose calibration/rectification
 #      helpers are reused). 'c' to capture, 'q'/ESC to finish.
 #
 #   2. Segment: draw a mask of the CLEVIS (the wrist link between the
-#      pitch pin and the jaw pin) on each right_rect frame. The window shows
+#      pitch pin and the jaw pin) on each <camera>_rect frame. The window shows
 #      two panels sharing one zoom/pan: the image to segment on the left,
 #      the same image with the GT clevis silhouette rendered over it on the
 #      right. Polygon tool by default (click vertices, Enter/space to
@@ -68,6 +69,20 @@ RECORDED_BY = 'gt_segmentation_eval.py'
 ANNOTATIONS_JSON_NAME = 'segmentation_annotations.json'
 MASK_SUBDIR = 'masks'
 EVAL_PDF_NAME = 'segmentation_eval.pdf'
+DEFAULT_CAMERA = 'left'
+
+
+def reference_camera(record: dict) -> str:
+    # records written before the reference camera was selectable all used the right camera
+    return record.get('reference_camera', 'right')
+
+
+def rect_image(record: dict) -> str:
+    return record[f'{reference_camera(record)}_rect_image']
+
+
+def rect_camera_matrix(record: dict) -> numpy.ndarray:
+    return numpy.array(record[f'camera_matrix_{reference_camera(record)}_rect'], dtype=numpy.float64)
 EVAL_JSON_NAME = 'segmentation_eval.json'
 
 REGION = 'clevis'
@@ -295,7 +310,7 @@ def load_gt_records(dataset_dir: str) -> list:
         records = json.load(f)
     if not records:
         raise SystemExit(f'{path} has no recorded frames')
-    if 'camera_matrix_right_rect' not in records[0] or 'cam_T_shaft_end' not in records[0]:
+    if f'camera_matrix_{reference_camera(records[0])}_rect' not in records[0] or 'cam_T_shaft_end' not in records[0]:
         raise SystemExit(f'{path} was recorded by an older image_generation_gt_hand_eye.py (no stereo-rectified '
                          f'intrinsics / shaft-end pose) -- re-record it.')
     return records
@@ -331,6 +346,7 @@ def run_record(args) -> bool:
     import image_generation_gt_hand_eye as gt
     import stereo_video_capture as svc
 
+    gt.check_hand_eye_camera(args.hand_eye_json, args.camera)
     calibration = gt.load_calibration_variants(args.hand_eye_json)
     if not calibration['alignment_applied']:
         print(f'\nWARNING: {args.hand_eye_json} has no applied GUI alignment (base-frame == pre-alignment), so '
@@ -339,13 +355,14 @@ def run_record(args) -> bool:
         if input('Record anyway? [y/N]: ').strip().lower() != 'y':
             return False
 
-    rectification = gt.load_stereo_rectification(args.stereo_calib_dir or gt.DEFAULT_STEREO_CALIB_DIR)
-    # hand-eye is relative to the raw right optical frame; the images are
+    camera = args.camera
+    rectification = gt.load_stereo_rectification(args.stereo_calib_dir or gt.DEFAULT_STEREO_CALIB_DIR, camera)
+    # hand-eye is relative to the raw reference-camera optical frame; the images are
     # stereo-rectified, so poses go through rect_T_cam_raw and project with
     # the rectified P's 3x3 (same as image_generation_gt_hand_eye.py)
     cam_T_base = calibration['post']
     rect_T_cam_raw = rectification['rect_T_cam_raw']
-    camera_matrix = rectification['camera_matrix_right_rect']
+    camera_matrix = rectification['camera_matrix_rect']
 
     os.makedirs(args.output_dir, exist_ok=True)
     gt_path = os.path.join(args.output_dir, GT_JSON_NAME)
@@ -353,14 +370,19 @@ def run_record(args) -> bool:
     if os.path.exists(gt_path):
         with open(gt_path, 'r') as f:
             records = json.load(f)
+    if records and reference_camera(records[0]) != camera:
+        raise SystemExit(f'{gt_path} was recorded against the {reference_camera(records[0])} camera -- resume it '
+                         f'with --camera {reference_camera(records[0])} or use a new --output-dir')
 
     ral = crtk.ral('gt_segmentation_eval')
     arm_handle = dvrk_camera_registration.ARM(ral, arm_name=args.psm_name, expected_interval=0.5)
+    from robot_kinematics_recorder import KinematicsRecorder
+    kinematics = KinematicsRecorder(ral, arm_handle, args.psm_name)   # recorded with every image
     ral.spin()
     ral.check_connections()
 
-    # right raw image straight from the DeckLink cards (DecklinkVideoGstreamerClient,
-    # run ./start_video_source.sh first) instead of /RIG/right/image_raw
+    # raw image straight from the DeckLink cards (DecklinkVideoGstreamerClient,
+    # run ./start_video_source.sh first) instead of /RIG/<camera>/image_raw
     video = svc.StereoVideoCapture(args.video_source)
     start_time = time.time()
 
@@ -373,22 +395,28 @@ def run_record(args) -> bool:
             print('Still within startup delay.')
             return
         try:
-            gripper_cp, _ = arm_handle.local.measured_cp()
-            jp, _ = arm_handle.measured_jp()
-            shaft_end_cp = arm_handle.local.forward_kinematics(jp[0:4])
-        except TimeoutError as e:
-            print(f'Cannot capture, PSM pose not available: {e}')
+            kin = kinematics.snapshot()
+        except (TimeoutError, RuntimeError) as e:
+            print(f'Cannot capture, robot kinematics not available: {e}')
             return
-        image = gt.rectify(rectification, 'right', frame.right)
+        base_T_gripper = numpy.array(kin['base_T_gripper'])
+        base_T_shaft_end = numpy.array(kin['base_T_shaft_end'])
+        image = gt.rectify(rectification, camera, getattr(frame, camera))
         idx = len(records)
-        fname = f'right_rect-{idx:04d}.png'
+        fname = f'{camera}_rect-{idx:04d}.png'
         cv2.imwrite(os.path.join(args.output_dir, fname), image)
         records.append({
             'frame_index': idx,
-            'right_rect_image': fname,
-            'cam_T_gripper': (rect_T_cam_raw @ cam_T_base @ gt.measured_cp_to_matrix(gripper_cp)).tolist(),
-            'cam_T_shaft_end': (rect_T_cam_raw @ cam_T_base @ gt.measured_cp_to_matrix(shaft_end_cp)).tolist(),
-            'camera_matrix_right_rect': camera_matrix.tolist(),
+            'reference_camera': camera,
+            f'{camera}_rect_image': fname,
+            'cam_T_gripper': (rect_T_cam_raw @ cam_T_base @ base_T_gripper).tolist(),
+            'cam_T_shaft_end': (rect_T_cam_raw @ cam_T_base @ base_T_shaft_end).tolist(),
+            'rect_T_cam_raw': rect_T_cam_raw.tolist(),
+            'base_T_gripper': kin['base_T_gripper'],
+            'base_T_shaft_end': kin['base_T_shaft_end'],
+            'joint_positions': kin['joint_positions'],
+            'kinematics': kin,          # PSM / ECM / setup-joint poses + uncalibrated kinematic chain
+            f'camera_matrix_{camera}_rect': camera_matrix.tolist(),
             'hand_eye_json': os.path.abspath(args.hand_eye_json),
             'alignment_applied': calibration['alignment_applied'],
             'recorded_by': RECORDED_BY,
@@ -403,7 +431,7 @@ def run_record(args) -> bool:
         while not ral.is_shutdown():
             frame = video.latest()
             if frame is not None:
-                img = gt.rectify(rectification, 'right', frame.right)
+                img = gt.rectify(rectification, camera, getattr(frame, camera))
                 line = f'Captured {len(records)}  --  [c]apture  [q/ESC] finish'
                 cv2.putText(img, line, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3, cv2.LINE_AA)
                 cv2.putText(img, line, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
@@ -469,9 +497,9 @@ class Annotator:
     def _load(self, index):
         self.index = index
         record = self.records[index]
-        self.image = cv2.imread(os.path.join(self.dataset_dir, record['right_rect_image']))
+        self.image = cv2.imread(os.path.join(self.dataset_dir, rect_image(record)))
         if self.image is None:
-            raise SystemExit(f'Could not read {record["right_rect_image"]}')
+            raise SystemExit(f'Could not read {rect_image(record)}')
         h, w = self.image.shape[:2]
         entry = self._entry(record)
         mask = None
@@ -484,7 +512,7 @@ class Annotator:
         else:
             cam_T_clevis = cam_T_joint_model(numpy.array(record['cam_T_shaft_end'], dtype=numpy.float64),
                                              numpy.array(record['cam_T_gripper'], dtype=numpy.float64))
-            K = numpy.array(record['camera_matrix_right_rect'], dtype=numpy.float64)
+            K = rect_camera_matrix(record)
             self.gt_mask = (render_silhouette(self.model, cam_T_clevis, K, (w, h)) > 127).astype(numpy.uint8)
             self.reference_label = 'Ground truth: hand-eye + 3D pose alignment (clevis silhouette)'
         self.history = []
@@ -503,7 +531,7 @@ class Annotator:
             entry['mask'] = rel
             entry['area_px'] = int((self.mask > 0).sum())
         entry['status'] = status
-        entry['image'] = record['right_rect_image']
+        entry['image'] = rect_image(record)
         entry['updated_at'] = time.time()
         entry['edit_seconds'] = entry.get('edit_seconds', 0.0) + (time.time() - self.loaded_at)
         self.loaded_at = time.time()
@@ -857,15 +885,15 @@ def run_evaluate(args, records, annotations) -> bool:
         idx = record['frame_index']
         started = time.time()
         drawn = cv2.imread(os.path.join(args.output_dir, frames[str(idx)]['mask']), cv2.IMREAD_GRAYSCALE) > 127
-        image = cv2.imread(os.path.join(args.output_dir, record['right_rect_image']))
-        K = numpy.array(record['camera_matrix_right_rect'], dtype=numpy.float64)
+        image = cv2.imread(os.path.join(args.output_dir, rect_image(record)))
+        K = rect_camera_matrix(record)
         size = (drawn.shape[1], drawn.shape[0])
         # the ground truth: post-alignment hand-eye @ kinematics, as recorded
         cam_T_clevis = cam_T_joint_model(numpy.array(record['cam_T_shaft_end'], dtype=numpy.float64),
                                          numpy.array(record['cam_T_gripper'], dtype=numpy.float64))
 
         gt_mask = render_silhouette(model, cam_T_clevis, K, size) > 127
-        result = {'frame_index': idx, 'image': record['right_rect_image'], 'iou': iou(gt_mask, drawn)}
+        result = {'frame_index': idx, 'image': rect_image(record), 'iou': iou(gt_mask, drawn)}
         fit_mask = None
         if gt_mask.any():
             window = crop_window([gt_mask, drawn], size, margin_frac=0.5)
@@ -945,6 +973,10 @@ def main():
     parser.add_argument('-S', '--stereo-calib-dir', type=str, default=None,
                         help="left.yaml/right.yaml for stereo rectification "
                              "(default: image_generation_gt_hand_eye.py's DEFAULT_STEREO_CALIB_DIR)")
+    parser.add_argument('--camera', choices=('left', 'right'), default=DEFAULT_CAMERA,
+                        help='reference camera to record (the camera the hand-eye calibration was solved against, '
+                             'camera_registration.py -c /RIG/<camera>). Existing datasets record their own. '
+                             f'Default: {DEFAULT_CAMERA}')
     parser.add_argument('--startup-delay', type=float, default=5.0)
     # evaluate
     parser.add_argument('--clevis-stl', type=str, default=DEFAULT_CLEVIS_STL)

@@ -11,7 +11,14 @@
 # downstream is the wrist clevis, whose pose needs both axes (see
 # hand_eye_diff_render_test.py's cam_T_joint_model).
 #
-# By default a live preview window (rectified right image) is shown and a
+# Reference camera: --camera left (default) or right -- the camera the
+# hand-eye calibration was solved against (camera_registration.py
+# -c /RIG/<camera>). Everything below that says "reference" is that camera;
+# both rectified images are always saved, and reference_camera /
+# image_field in the JSONs say which one the poses project onto. Datasets
+# without reference_camera were recorded against the right camera.
+#
+# By default a live preview window (rectified reference image) is shown and a
 # frame is only captured when you press 'c' (q or ESC to quit). Pass
 # --automatic to instead capture a frame every --interval seconds.
 #
@@ -39,12 +46,12 @@
 # like OpencvCameraCalibration's stereo_camera_calibration_archits_charuco_board.sh
 # does (cv2.initUndistortRectifyMap(K, D, R, P, size, CV_16SC2) + cv2.remap
 # INTER_LINEAR, from that run's left.yaml/right.yaml). This is NOT the same
-# as the rig's /right/image_rect, which only undistorts (R = I, P = [K|0]).
+# as the rig's /<camera>/image_rect, which only undistorts (R = I, P = [K|0]).
 #
-# The hand-eye calibration is relative to the raw (un-rotated) right
-# optical frame; the stereo-rectified right camera is rotated from that by
-# right.yaml's rectification_matrix R. So every cam_T_* below is
-# rect_T_cam_raw @ (raw-frame pose), and projects onto right_rect-XXXX.png
+# The hand-eye calibration is relative to the raw (un-rotated) reference
+# optical frame; the stereo-rectified reference camera is rotated from that by
+# <camera>.yaml's rectification_matrix R. So every cam_T_* below is
+# rect_T_cam_raw @ (raw-frame pose), and projects onto <camera>_rect-XXXX.png
 # with P[:3,:3] and zero distortion. The raw-frame poses are kept as
 # cam_raw_T_*.
 
@@ -82,12 +89,19 @@ DEFAULT_STEREO_CALIB_DIR = os.path.expanduser(
     '~/OpencvCameraCalibration/output/charuco-test-dataset/results_with_full_dist_dvrk_classic_lr_fixed')
 
 VARIANTS_JSON_NAME = 'calibration_variants.json'
+DEFAULT_CAMERA = 'left'   # reference camera (must match camera_registration.py -c /RIG/<camera>)
+
+
+def reference_camera(d: dict) -> str:
+    # a gripper_ground_truth.json record or calibration_variants.json meta; datasets recorded before the
+    # reference camera was selectable all used the right camera
+    return d.get('reference_camera', 'right')
 PRIMARY_VARIANT = 'hand_eye_post_alignment'
 
 # Nominal dVRK ECM tip frame -> OpenCV camera frame: the same x/y flip
 # camera_registration.py's save_registration applies to go from OpenCV to
 # dVRK convention (it's its own inverse). Ignores the real tip -> optical
-# centre offset, which is part of why the kinematic variant is least accurate.
+# centre offset (and which eye is the reference), which is part of why the kinematic variant is least accurate.
 CAM_T_ECM_TIP = numpy.diag([-1.0, -1.0, 1.0, 1.0])
 
 # overlay colors (BGR) per variant
@@ -115,6 +129,21 @@ def load_hand_eye_calibration(json_file: str) -> numpy.ndarray:
     with open(json_file, 'r') as f:
         data = json.load(f)
     return numpy.array(data['base-frame']['transform']).reshape(4, 4)
+
+
+def check_hand_eye_camera(hand_eye_json: str, camera: str):
+    # camera_registration.py writes base-frame.reference-frame = the camera's frame (/RIG/<camera>_frame); a
+    # calibration solved against the other camera must not be combined with this camera's images
+    with open(hand_eye_json, 'r') as f:
+        ref = json.load(f).get('base-frame', {}).get('reference-frame', '')
+    other = 'right' if camera == 'left' else 'left'
+    if f'{other}_frame' in ref or ref.rstrip('/').endswith(f'/{other}'):
+        raise SystemExit(f'{hand_eye_json} was solved against the {other} camera (reference-frame "{ref}") but '
+                         f'--camera is {camera}. Re-run camera_registration.py -c /RIG/{camera}, or pass '
+                         f'--camera {other}.')
+    if camera not in ref:
+        print(f'WARNING: {hand_eye_json} reference-frame "{ref}" does not name the {camera} camera -- make sure '
+              f'it was solved with camera_registration.py -c /RIG/{camera}.')
 
 
 def load_calibration_variants(hand_eye_json: str, pre_alignment_json: str = None) -> dict:
@@ -146,7 +175,7 @@ def load_calibration_variants(hand_eye_json: str, pre_alignment_json: str = None
     }
 
 
-def load_stereo_rectification(calib_dir: str) -> dict:
+def load_stereo_rectification(calib_dir: str, camera: str = DEFAULT_CAMERA) -> dict:
     # Reads the ROS camera_info-style left.yaml/right.yaml that
     # cam_calib_lib's stereo_calibration_pipeline writes, and builds the same
     # rectification maps its compute_rectification_maps does.
@@ -166,12 +195,15 @@ def load_stereo_rectification(calib_dir: str) -> dict:
         map1, map2 = cv2.initUndistortRectifyMap(K, D, R, P, size, cv2.CV_16SC2)
         sides[side] = {'path': os.path.abspath(path), 'size': size, 'K': K, 'D': D, 'R': R, 'P': P,
                        'map1': map1, 'map2': map2}
+    # the reference camera's raw optical frame -> its stereo-rectified frame
     rect_T_cam_raw = numpy.eye(4)
-    rect_T_cam_raw[0:3, 0:3] = sides['right']['R']
+    rect_T_cam_raw[0:3, 0:3] = sides[camera]['R']
     return {
         'calib_dir': os.path.abspath(calib_dir),
         'sides': sides,
-        'camera_matrix_right_rect': sides['right']['P'][0:3, 0:3].copy(),
+        'camera': camera,
+        'camera_matrix_rect': sides[camera]['P'][0:3, 0:3].copy(),
+        f'camera_matrix_{camera}_rect': sides[camera]['P'][0:3, 0:3].copy(),
         'rect_T_cam_raw': rect_T_cam_raw,
     }
 
@@ -239,8 +271,9 @@ class GroundTruthCapture:
                  video_source: str = svc.DEFAULT_SOURCE_NAME):
         self.arm_handle = arm_handle
         self.calibration = calibration
-        self.cam_T_base = calibration['post']  # raw right optical frame
+        self.cam_T_base = calibration['post']  # raw reference-camera optical frame
         self.rectification = rectification
+        self.camera = rectification['camera']
         self.rect_T_cam_raw = rectification['rect_T_cam_raw']
         self.psm_name = psm_name
         self.hand_eye_json = hand_eye_json
@@ -258,17 +291,21 @@ class GroundTruthCapture:
         self.gt_json_path = os.path.join(self.out_dir, 'gripper_ground_truth.json')
         self.records = self._load_existing_records()
         self.count = len(self.records)
-        if self.records and 'camera_matrix_right_rect' not in self.records[0]:
+        if self.records and not any(k.startswith('camera_matrix_') for k in self.records[0]):
             # older datasets' right_rect-*.png are the rig's undistort-only
             # image_rect, in a different camera frame than these -- don't mix
             raise SystemExit(f'{self.gt_json_path} was recorded before stereo rectification was added '
                              f'(different right_rect frame/intrinsics) -- use a new --output-dir.')
+        if self.records and reference_camera(self.records[0]) != self.camera:
+            raise SystemExit(f'{self.gt_json_path} was recorded against the {reference_camera(self.records[0])} '
+                             f'camera -- resume it with --camera {reference_camera(self.records[0])} or use a new '
+                             f'--output-dir.')
         self.variants_json_path = os.path.join(self.out_dir, VARIANTS_JSON_NAME)
         self.variant_records = self._load_existing_variant_records()
         self.last_save = 0.0
 
-        # stereo-rectified right image: P's 3x3, zero distortion
-        self.camera_matrix = rectification['camera_matrix_right_rect']
+        # stereo-rectified reference image: P's 3x3, zero distortion
+        self.camera_matrix = rectification['camera_matrix_rect']
         self.dist_coeffs = numpy.zeros((5, 1))
 
         # Raw left/right straight from the DeckLink cards
@@ -282,11 +319,16 @@ class GroundTruthCapture:
             path = svc.calibration_yaml_path(side, RIG)
             self.latest_camera_info[side] = svc.load_camera_info(side, RIG, path)
             print(f'{side} camera_info from {path}')
-        print(f'Stereo rectification from {rectification["calib_dir"]}')
+        print(f'Stereo rectification from {rectification["calib_dir"]}; reference camera: {self.camera}')
         for name, topic in self.pose_topics.items():
             print(f'Subscribing to {topic} ({name})')
         print(f'Saving pairs + gripper ground truth to ./{self.out_dir}/ '
               f'(+ {VARIANTS_JSON_NAME}: kinematic / pre / post-alignment poses)')
+
+        # the pipeline-wide kinematics snapshot (robot_kinematics_recorder.py): SUJ / ECM / PSM poses + joint
+        # states (ECM, SUJ, PSM + jaw), stored with every frame like every other image-recording script
+        from robot_kinematics_recorder import KinematicsRecorder
+        self.kinematics = KinematicsRecorder(ral, arm_handle, psm_name, max_pose_age)
 
         # crtk.ral has no public accessor for its underlying rclpy node
         node = ral._node
@@ -333,11 +375,12 @@ class GroundTruthCapture:
             'psm_name': self.psm_name,
             'primary_variant': PRIMARY_VARIANT,
             'variants': list(VARIANT_COLORS),
-            'image_field': 'right_rect_image',
-            # stereo-rectified right image: project cam_T_* with P's 3x3 and
+            'reference_camera': self.camera,
+            'image_field': f'{self.camera}_rect_image',
+            # stereo-rectified reference image: project cam_T_* with P's 3x3 and
             # zero distortion, same as gripper_ground_truth.json
-            'camera_matrix_right_rect': self.camera_matrix.tolist(),
-            'dist_coeffs_right_rect': [0.0] * 5,
+            f'camera_matrix_{self.camera}_rect': self.camera_matrix.tolist(),
+            f'dist_coeffs_{self.camera}_rect': [0.0] * 5,
             'rect_T_cam_raw': self.rect_T_cam_raw.tolist(),
             'stereo_rectification': {
                 'calib_dir': self.rectification['calib_dir'],
@@ -367,11 +410,11 @@ class GroundTruthCapture:
         # rig published then; if that differs from the stereo calibration
         # used here, cam_T_base's frame is only approximately the one these
         # rectification maps assume -- worth redoing the hand-eye calibration.
-        info = self.latest_camera_info.get('right')
+        info = self.latest_camera_info.get(self.camera)
         if info is None:
             return None
         live_K = numpy.array(info.k).reshape(3, 3)
-        return bool(numpy.allclose(live_K, self.rectification['sides']['right']['K'], atol=1.0))
+        return bool(numpy.allclose(live_K, self.rectification['sides'][self.camera]['K'], atol=1.0))
 
     def _variant_record(self, cam_raw_T_gripper, cam_raw_T_shaft_end, **extra):
         cam_T_gripper = self.rect_T_cam_raw @ cam_raw_T_gripper
@@ -382,8 +425,8 @@ class GroundTruthCapture:
             'cam_T_shaft_end': cam_T_shaft_end.tolist(),
             'cam_raw_T_gripper': cam_raw_T_gripper.tolist(),
             'cam_raw_T_shaft_end': cam_raw_T_shaft_end.tolist(),
-            'gripper_pixel_right_rect': project_origin(self.camera_matrix, cam_T_gripper),
-            'shaft_end_pixel_right_rect': project_origin(self.camera_matrix, cam_T_shaft_end),
+            f'gripper_pixel_{self.camera}_rect': project_origin(self.camera_matrix, cam_T_gripper),
+            f'shaft_end_pixel_{self.camera}_rect': project_origin(self.camera_matrix, cam_T_shaft_end),
         }
 
     def automatic_capture_due(self) -> bool:
@@ -394,7 +437,7 @@ class GroundTruthCapture:
         frame = self.capture.latest()
         if frame is None:
             return
-        img = rectify(self.rectification, 'right', frame.right)
+        img = rectify(self.rectification, self.camera, getattr(frame, self.camera))
 
         now = time.time()
         mode = f'automatic every {self.interval:.1f}s' if self.automatic else '[c]apture'
@@ -437,8 +480,9 @@ class GroundTruthCapture:
             psm_cp, _ = self.arm_handle.measured_cp()  # ECM tip -> PSM tip, through the SUJ
             m_jp, _ = self.arm_handle.measured_jp()
             shaft_end_cp = self.arm_handle.local.forward_kinematics(m_jp[0:4])
-        except TimeoutError as e:
-            print(f'Skipping frame, gripper pose not available: {e}')
+            kinematics = self.kinematics.snapshot()
+        except (TimeoutError, RuntimeError) as e:
+            print(f'Skipping frame, robot kinematics not available: {e}')
             return False
 
         self.last_save = now
@@ -447,12 +491,13 @@ class GroundTruthCapture:
         right_img = frame.right
         left_rect_img = rectify(self.rectification, 'left', left_img)
         right_rect_img = rectify(self.rectification, 'right', right_img)
+        ref_rect_img = left_rect_img if self.camera == 'left' else right_rect_img
 
         lfname = f'left-{self.count:04d}.png'
         rfname = f'right-{self.count:04d}.png'
         left_rect_fname = f'left_rect-{self.count:04d}.png'
         rect_fname = f'right_rect-{self.count:04d}.png'
-        overlay_fname = f'right_rect_overlay-{self.count:04d}.png'
+        overlay_fname = f'{self.camera}_rect_overlay-{self.count:04d}.png'
         cv2.imwrite(os.path.join(self.out_dir, lfname), left_img)
         cv2.imwrite(os.path.join(self.out_dir, rfname), right_img)
         cv2.imwrite(os.path.join(self.out_dir, left_rect_fname), left_rect_img)
@@ -462,12 +507,12 @@ class GroundTruthCapture:
         cam_raw_T_gripper = self.cam_T_base @ base_T_gripper
         base_T_shaft_end = measured_cp_to_matrix(shaft_end_cp)
         cam_raw_T_shaft_end = self.cam_T_base @ base_T_shaft_end
-        # into the stereo-rectified right frame right_rect-XXXX.png shows
+        # into the stereo-rectified reference frame <camera>_rect-XXXX.png shows
         cam_T_gripper = self.rect_T_cam_raw @ cam_raw_T_gripper
         cam_T_shaft_end = self.rect_T_cam_raw @ cam_raw_T_shaft_end
 
         overlay_img, shaft_pixel = draw_axis(
-            right_rect_img.copy(), self.camera_matrix, self.dist_coeffs, cam_T_shaft_end
+            ref_rect_img.copy(), self.camera_matrix, self.dist_coeffs, cam_T_shaft_end
         )
         overlay_img = cv2.circle(overlay_img, shaft_pixel, 5, (255, 255, 0), -1)
         overlay_img, gripper_pixel = draw_axis(
@@ -506,11 +551,11 @@ class GroundTruthCapture:
                 cam_raw_T_gripper, cam_raw_T_shaft_end, cam_T_base=self.cam_T_base.tolist()),
         }
 
-        variants_overlay_fname = f'right_rect_variants_overlay-{self.count:04d}.png'
-        variants_img = right_rect_img.copy()
+        variants_overlay_fname = f'{self.camera}_rect_variants_overlay-{self.count:04d}.png'
+        variants_img = ref_rect_img.copy()
         for i, (name, v) in enumerate(variants.items()):
             color = VARIANT_COLORS[name]
-            g, s = v['gripper_pixel_right_rect'], v['shaft_end_pixel_right_rect']
+            g, s = v[f'gripper_pixel_{self.camera}_rect'], v[f'shaft_end_pixel_{self.camera}_rect']
             # skip points behind the camera or wildly off-image (cv2 needs int32)
             on_screen = [p for p in (s, g) if p is not None and max(abs(p[0]), abs(p[1])) < 1e5]
             pts = [tuple(int(round(c)) for c in p) for p in on_screen]
@@ -530,6 +575,7 @@ class GroundTruthCapture:
             'right_image': rfname,
             'left_rect_image': left_rect_fname,
             'right_rect_image': rect_fname,
+            'reference_camera': self.camera,
             'variants_overlay_image': variants_overlay_fname,
             'joint_positions': [float(v) for v in m_jp],
             'kinematic_chain': {
@@ -545,6 +591,7 @@ class GroundTruthCapture:
                 'chain_closure_error_mm': chain_closure_mm,
             },
             'raw_poses': raw_poses,
+            'kinematics': kinematics,          # robot_kinematics_recorder snapshot (incl. joint states)
             'variants': variants,
         })
         self._save_variant_records()
@@ -556,7 +603,8 @@ class GroundTruthCapture:
             'right_image': rfname,
             'left_rect_image': left_rect_fname,
             'right_rect_image': rect_fname,
-            'right_rect_overlay_image': overlay_fname,
+            'reference_camera': self.camera,
+            f'{self.camera}_rect_overlay_image': overlay_fname,
             'base_T_gripper': base_T_gripper.tolist(),
             'cam_T_gripper': cam_T_gripper.tolist(),
             'base_T_shaft_end': base_T_shaft_end.tolist(),
@@ -564,17 +612,17 @@ class GroundTruthCapture:
             'cam_raw_T_gripper': cam_raw_T_gripper.tolist(),
             'cam_raw_T_shaft_end': cam_raw_T_shaft_end.tolist(),
             'rect_T_cam_raw': self.rect_T_cam_raw.tolist(),
-            # intrinsics to render cam_T_* onto right_rect_image (zero distortion)
-            'camera_matrix_right_rect': self.camera_matrix.tolist(),
-            'image_size_right_rect': list(self.rectification['sides']['right']['size']),
+            # intrinsics to render cam_T_* onto <camera>_rect_image (zero distortion)
+            f'camera_matrix_{self.camera}_rect': self.camera_matrix.tolist(),
+            f'image_size_{self.camera}_rect': list(self.rectification['sides'][self.camera]['size']),
             'joint_positions': [float(v) for v in m_jp],
-            'gripper_pixel_right_rect': list(gripper_pixel),
-            'shaft_end_pixel_right_rect': list(shaft_pixel),
+            f'gripper_pixel_{self.camera}_rect': list(gripper_pixel),
+            f'shaft_end_pixel_{self.camera}_rect': list(shaft_pixel),
         })
         self._save_records()
 
         if self._live_K_matches_stereo_K() is False:
-            print(f'WARNING: live /{RIG}/right/camera_info K differs from {self.rectification["calib_dir"]} -- '
+            print(f'WARNING: live /{RIG}/{self.camera}/camera_info K differs from {self.rectification["calib_dir"]} -- '
                   f'the hand-eye calibration may have been solved with other intrinsics.')
         print(f'Saved frame {self.count}: {lfname}, {rfname}, {left_rect_fname}, {rect_fname} '
               f'(gripper px {gripper_pixel})')
@@ -606,6 +654,11 @@ def main():
         '-S', '--stereo-calib-dir', type=str, default=DEFAULT_STEREO_CALIB_DIR,
         help='output_path of stereo_camera_calibration_archits_charuco_board.sh, holding the left.yaml/right.yaml '
              f'used to stereo-rectify the raw images (default: {DEFAULT_STEREO_CALIB_DIR})',
+    )
+    parser.add_argument(
+        '--camera', choices=('left', 'right'), default=DEFAULT_CAMERA,
+        help='reference camera the poses are expressed in and projected onto -- must be the camera the hand-eye '
+             f'calibration was solved against (camera_registration.py -c /RIG/<camera>). Default: {DEFAULT_CAMERA}',
     )
     parser.add_argument(
         '--max-pose-age', type=float, default=1.0,
@@ -641,12 +694,13 @@ def main():
     ral.spin()
     ral.check_connections()
 
+    check_hand_eye_camera(args.hand_eye_json, args.camera)
     calibration = load_calibration_variants(args.hand_eye_json, args.pre_alignment_json)
     pre_post_mm = numpy.linalg.norm(calibration['pre'][0:3, 3] - calibration['post'][0:3, 3]) * 1000.0
     print(f'Hand-eye: post-alignment from {args.hand_eye_json} (primary); pre-alignment from '
           f'{calibration["pre_source"] or "(same as post)"} ({pre_post_mm:.2f}mm apart)')
 
-    rectification = load_stereo_rectification(args.stereo_calib_dir)
+    rectification = load_stereo_rectification(args.stereo_calib_dir, args.camera)
 
     capture = GroundTruthCapture(ral, arm_handle, calibration, rectification, args.output_dir, args.interval,
                                  args.startup_delay, automatic=args.automatic, psm_name=args.psm_name,

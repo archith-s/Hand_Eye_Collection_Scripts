@@ -16,7 +16,8 @@
 #
 #   ./start_video_source.sh                      # terminal 1
 #   python3 stereo_video_ros_bridge.py           # terminal 2
-#   ros2 run dvrk_camera_registration camera_registration.py -p PSM1 -m 0.015 -c /${RIG}/right -M safe
+#   ros2 run dvrk_camera_registration camera_registration.py -p PSM1 -m 0.015 -c /${RIG}/left -M safe
+#   (the hand-eye reference camera: left by default in every script here, see their --camera option)
 
 import argparse
 
